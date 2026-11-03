@@ -374,7 +374,7 @@ async def rawg_search(c: httpx.AsyncClient, q: str) -> list[Game]:
     if not RAWG_KEY:
         return []
     r = await c.get("https://api.rawg.io/api/games", params={
-        "key": RAWG_KEY, "search": q, "page_size": 40})
+        "key": RAWG_KEY, "search": q, "page_size": 40}, timeout=8)
     return [rawg_to_game(x) for x in r.json().get("results", [])] if r.status_code == 200 else []
 
 
@@ -768,19 +768,29 @@ class GameCal(App):
                 pass
         toks = q.lower().split()
         local = [g for g in self.pool if matches(g.name, toks)]
-        steam_r, rawg_r = await asyncio.gather(steam_search(c, q), rawg_search(c, q),
-                                               return_exceptions=True)
-        steam = [] if isinstance(steam_r, Exception) else steam_r
-        rawg = [] if isinstance(rawg_r, Exception) else rawg_r
-        res = merge(local, *([g for g in lst if matches(g.name, toks)] for lst in (steam, rawg)))
+        found: dict[str, list[Game]] = {}
 
         def score(g: Game) -> int:
             # Wikipedia/Steam têm piso, para não ficarem atrás de jogos amadores da RAWG
             return g.pop if g.sources == ["RAWG"] else max(g.pop, 50)
 
-        res.sort(key=lambda g: (-score(g), -(g.d.toordinal() if g.d else 0)))
-        self.search_results = res
-        self.render_table()
+        def show() -> None:
+            res = merge(local, *([g for g in lst if matches(g.name, toks)] for lst in found.values()))
+            res.sort(key=lambda g: (-score(g), -(g.d.toordinal() if g.d else 0)))
+            self.search_results = res
+            self.render_table()
+
+        async def run(name: str, coro) -> None:
+            # Cada fonte entra na tabela quando responde: a RAWG fora do ar
+            # (HTTP 522 após ~20 s) não segura mais os resultados da Steam.
+            try:
+                found[name] = await coro
+            except Exception:  # noqa: BLE001
+                found[name] = []
+            show()
+
+        show()
+        await asyncio.gather(run("steam", steam_search(c, q)), run("rawg", rawg_search(c, q)))
 
     # ── ações
     def action_search(self) -> None:
