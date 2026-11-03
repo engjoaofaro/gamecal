@@ -352,12 +352,15 @@ async def fetch_rawg(c: httpx.AsyncClient, start: date, end: date, force=False) 
         return cached
     out: list[Game] = []
     for pg in (1, 2, 3, 4, 5):
+        # A RAWG às vezes fica fora do ar (HTTP 522 após ~20 s); não deixa ela segurar a tela.
         r = await c.get("https://api.rawg.io/api/games", params={
             "key": RAWG_KEY, "dates": f"{start},{end}", "ordering": "released",
-            "page_size": 40, "page": pg})
+            "page_size": 40, "page": pg}, timeout=12)
         if r.status_code in (401, 403):
             raise PermissionError("chave RAWG inválida")
         if r.status_code != 200:
+            if not out:  # falhou logo na 1ª página: erro visível e sem gravar cache vazio
+                raise RuntimeError(f"HTTP {r.status_code}")
             break
         j = r.json()
         out += [rawg_to_game(x) for x in j.get("results", [])]
@@ -578,26 +581,38 @@ class GameCal(App):
         self.status = {"Wikipedia": "…", "Steam": "…", "RAWG": "…" if RAWG_KEY else "sem chave"}
         self.render_srcs()
 
-        async def run(name, coro):
+        parts: dict[str, list[Game]] = {}
+
+        def refresh() -> None:
+            # Mostra o que já chegou: a tabela vai se completando fonte a fonte,
+            # em vez de esperar a mais lenta (normalmente a RAWG).
+            wiki = [g for y in years for g in parts.get(f"wiki{y}", [])]
+            self.pool = merge(wiki, parts.get("steam", []), parts.get("rawg", []))
+            self.render_table()
+
+        async def run(name, slot, coro):
             try:
                 r = await coro
                 prev = self.status.get(name, "")
                 n = len(r) + (int(prev.split("· ")[1]) if name == "Wikipedia" and "· " in prev else 0)
                 self.status[name] = f"ok · {n}"
+                parts[slot] = r
                 return r
             except Exception as e:  # noqa: BLE001
-                self.status[name] = f"erro: {type(e).__name__}"
+                # Curto para caber no painel "Fontes" (ex.: "erro: timeout", "erro: HTTP 522").
+                msg = ("timeout" if isinstance(e, httpx.TimeoutException)
+                       else str(e) if isinstance(e, RuntimeError) and str(e)
+                       else type(e).__name__)
+                self.status[name] = f"erro: {msg}"
                 return []
             finally:
                 self.render_srcs()
+                refresh()
 
         c = self.client
-        wikis = [run("Wikipedia", fetch_wiki(c, y, force)) for y in years]
-        res = await asyncio.gather(*wikis, run("Steam", fetch_steam_upcoming(c, force)),
-                                   run("RAWG", fetch_rawg(c, self.today, end, force)))
-        wiki = [g for r in res[:len(years)] for g in r]
-        self.pool = merge(wiki, res[-2], res[-1])
-        self.render_table()
+        wikis = [run("Wikipedia", f"wiki{y}", fetch_wiki(c, y, force)) for y in years]
+        await asyncio.gather(*wikis, run("Steam", "steam", fetch_steam_upcoming(c, force)),
+                             run("RAWG", "rawg", fetch_rawg(c, self.today, end, force)))
 
     # ── render
     def render_top(self) -> None:
