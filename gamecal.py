@@ -18,6 +18,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 import webbrowser
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
@@ -79,8 +80,24 @@ def group_of(p: str) -> str:
     return "Outros"
 
 
+# Palavras que, sozinhas, não dizem qual é o jogo ("弃神遗境 Demo").
+GENERIC = set("demo playtest prologue alpha beta remake remaster edition deluxe online vr hd dx "
+              "episode ep vol ver the i ii iii iv v vi vii viii ix x".split())
+
+
 def norm(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """Identidade do jogo no merge e no UID do .ics: mudar o resultado duplica eventos já exportados."""
+    low = name.lower()
+    clean = re.sub(r"[^a-z0-9]", "", low)
+    if any(w not in GENERIC for w in re.findall("[a-z]+", low)):
+        return clean
+    # Tira antes os enfeites de marca, que o NFKC viraria em letras, e os seletores de emoji.
+    full = unicodedata.normalize("NFKC", re.sub("™|℠|ᵀᴹ|[\ufe00-\ufe0f]", "", name))
+    if not any(c.isalpha() and c >= "\u0370" and not "\u1e00" <= c <= "\u1eff" for c in full):
+        return clean
+    # Nome em outro alfabeto: vale inteiro. "ς" é o "σ" do fim da palavra.
+    full = full.lower().replace("ς", "σ")
+    return "".join(c for c in full if unicodedata.category(c)[0] in "LMN")
 
 
 def matches(name: str, toks: list[str]) -> bool:
@@ -379,13 +396,23 @@ async def rawg_search(c: httpx.AsyncClient, q: str) -> list[Game]:
 
 
 # ───────────────────────────── merge ─────────────────────────────
-def merge(*lists: list[Game]) -> list[Game]:
+def merge(*lists: list[Game], today: date | None = None) -> list[Game]:
+    year = (today or date.today()).year
+
+    def same(a: Game, b: Game) -> bool:
+        if a.d and b.d:
+            return abs((a.d - b.d).days) <= 1
+        # Sem data exata é jogo por sair: não pode herdar a data de um antigo de mesmo nome.
+        known = a.d or b.d
+        return known is None or known.year >= year
+
     by: dict[str, list[Game]] = {}
     for lst in lists:
         for g in lst:
             bucket = by.setdefault(norm(g.name), [])
-            for e in bucket:
-                if (e.d is None or g.d is None or abs((e.d - g.d).days) <= 1):
+            # Primeiro os de data exata: senão um sem data toma o lugar e o jogo aparece duas vezes.
+            for e in sorted(bucket, key=lambda e: e.d is None):
+                if same(e, g):
                     for p in g.platforms:
                         if p not in e.platforms:
                             e.platforms.append(p)
